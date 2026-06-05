@@ -337,14 +337,17 @@ class Model_Plus(nn.Module):  ##修改
         if loss_fn == 'mse':
             self.criterion = nn.MSELoss()
 
-    def forward(self, x, adj, origin_y, agg_y=None, agg_mtx=None, use_agg=True):
+    def forward(self, x, adj, origin_y, agg_y=None, agg_mtx=None, use_agg=True, selection=None):
         x = self.mlp(x)
         h = F.leaky_relu(self.hgnn(x, adj))
         x_prime = F.leaky_relu(self.predictor(h))
         if self.platform == 'Visium' or not use_agg:
             loss = self.criterion(x_prime, origin_y)
         else:
-            loss = self.criterion(torch.mm(agg_mtx, x_prime), agg_y)
+            if selection is not None:
+                loss = self.criterion(torch.mm(agg_mtx, x_prime[selection]), agg_y)
+            else:
+                loss = self.criterion(torch.mm(agg_mtx, x_prime), agg_y)
         if self.use_dgi:
             nb_nodes = x.shape[0]
             x_shuffle = x[torch.randperm(nb_nodes)]

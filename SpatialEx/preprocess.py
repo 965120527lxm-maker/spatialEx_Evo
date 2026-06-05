@@ -332,7 +332,7 @@ def Build_graph_for_high_dim_feat(x, weighted=False, num_neighbors=50, device='c
     if return_type == 'coo':
         if not isinstance(adj, sp.coo_matrix):
             adj = adj.tocoo()
-    elif return_type == 'crs':
+    elif return_type == 'csr':
         if not isinstance(adj, sp.csr_matrix):
             adj = adj.tocsr()
     return adj
@@ -349,7 +349,7 @@ def Build_hypergraph(x, metric='euclidean', graph_type='knn', radius=50, num_nei
 
 
 def Build_hypergraph_spatial_and_HE(adata, num_neighbors=7, batch_size=4096, normalize=False, graph_kind='spatial',
-                                    return_type='coo', device="cpu"):
+                                    return_type='csr', device="cpu"):
     if graph_kind.lower() == 'spatial':
         H1 = Build_graph(adata.obsm['spatial'], graph_type='knn', num_neighbors=num_neighbors, return_type=return_type)
         H = H1.T
@@ -371,7 +371,7 @@ def Build_hypergraph_spatial_and_HE(adata, num_neighbors=7, batch_size=4096, nor
     if return_type == 'coo':
         if not isinstance(H, sp.coo_matrix):
             H = H.tocoo()
-    elif return_type == 'crs':
+    elif return_type == 'csr':
         if not isinstance(H, sp.csr_matrix):
             H = H.tocsr()
     return H
@@ -379,6 +379,7 @@ def Build_hypergraph_spatial_and_HE(adata, num_neighbors=7, batch_size=4096, nor
 
 # 常规图归一化
 def normalize_graph(H, edge_weight=None, norm_type='gcn'):
+    adj = H.copy()
     if norm_type == 'row':
         normalization_factors = sp.csr_matrix(1.0 / adj.sum(1))  # 行归一化
         adj = adj.multiply(normalization_factors)
