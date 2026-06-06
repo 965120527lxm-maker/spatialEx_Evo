@@ -396,8 +396,8 @@ def normalize_graph(H, edge_weight=None, norm_type='gcn'):
         D = sp.diags(np.power(D.astype(float), -0.5), offsets=0, format='coo')
         adj = D @ H @ D
     elif norm_type == 'hpnn':
-        DE = np.squeeze(H.sum(0).A)
-        DV = np.squeeze(H.sum(1).A)
+        DE = np.array(np.squeeze(H.sum(0).A)).flatten()
+        DV = np.array(np.squeeze(H.sum(1).A)).flatten()
         DE = sp.diags(np.power(DE.astype(float), -1), offsets=0, format='csr')
         DV = sp.diags(np.power(DV.astype(float), -0.5), offsets=0, format='csr')
         if edge_weight != None:

@@ -321,7 +321,7 @@ class Model_Plus(nn.Module):  ##修改
         self.use_dgi = use_dgi
         self.mlp = nn.Sequential(nn.Linear(in_dim, hidden_dim),
                                  nn.LeakyReLU(0.1),
-                                 nn.BatchNorm1d(hidden_dim))
+                                 nn.LayerNorm(hidden_dim))  # Fix: BatchNorm1d crashes on batch_size=1
         self.hgnn = HGNN(in_dim=hidden_dim,
                          num_hidden=hidden_dim,
                          out_dim=hidden_dim,
@@ -384,7 +384,7 @@ class Regression(nn.Module):
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LeakyReLU(0.1),
-            nn.BatchNorm1d(hidden_dim),
+            nn.LayerNorm(hidden_dim),  # Fix: BatchNorm1d crashes on batch_size=1
             nn.Linear(hidden_dim, out_dim),
             nn.LeakyReLU(0.1),
         )

@@ -4,8 +4,9 @@ Improved SpatialEx model using Graph Transformer and Masked Feature Prediction.
 This module provides an alternative architecture that:
 1. Replaces HGNN with Graph Transformer for adaptive neighborhood aggregation
 2. Replaces DGI contrastive learning with Masked Feature Prediction self-supervision
-3. Adds multi-resolution graph fusion
-4. Uses Cross-Attention based Omics Translator in SpatialEx+
+3. Uses Cross-Attention based Omics Translator in SpatialEx+
+
+Key design choice: Neighbor-sparse attention (O(N*k) instead of O(N^2))
 """
 
 import torch
@@ -15,8 +16,36 @@ import torch.nn.functional as F
 from .utils import create_activation
 
 
+def scatter_softmax(src, index, num_nodes=None):
+    """
+    Sparse softmax along index dimension.
+    src: [E, H] attention scores
+    index: [E] row indices (source nodes)
+    """
+    if num_nodes is None:
+        num_nodes = index.max().item() + 1
+    
+    # For numerical stability, subtract max per row
+    # Use scatter_max equivalent
+    max_per_node = torch.full((num_nodes, src.size(1)), float('-inf'), device=src.device, dtype=src.dtype)
+    max_per_node = max_per_node.scatter_reduce(0, index.unsqueeze(1).expand(-1, src.size(1)), src, reduce='amax', include_self=False)
+    max_per_node = torch.where(torch.isinf(max_per_node), torch.zeros_like(max_per_node), max_per_node)
+    
+    exp_src = torch.exp(src - max_per_node[index])
+    sum_exp = torch.zeros(num_nodes, src.size(1), device=src.device, dtype=src.dtype)
+    sum_exp = sum_exp.scatter_add(0, index.unsqueeze(1).expand(-1, src.size(1)), exp_src)
+    
+    out = exp_src / (sum_exp[index] + 1e-8)
+    return out
+
+
 class GraphTransformerLayer(nn.Module):
-    """Graph Transformer layer with multi-head self-attention over spatial neighbors."""
+    """
+    Graph Transformer layer with sparse neighbor attention.
+    
+    Only computes attention between each node and its neighbors,
+    achieving O(N * k) complexity instead of O(N^2).
+    """
     
     def __init__(self, in_dim, hidden_dim, num_heads=8, dropout=0.1, activation='prelu'):
         super(GraphTransformerLayer, self).__init__()
@@ -47,37 +76,64 @@ class GraphTransformerLayer(nn.Module):
     def forward(self, x, adj, return_attn=False):
         """
         x: [N, in_dim]
-        adj: [N, N] sparse adjacency matrix (neighbors = 1, others = 0)
+        adj: sparse adjacency matrix [N, N] (torch sparse tensor)
+               neighbors have value 1 (or any positive weight)
         """
-        # Multi-head self-attention with neighborhood mask
         residual = x
         x = self.norm1(x)
         
-        q = self.q_proj(x).view(x.size(0), self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(x.size(0), self.num_heads, self.head_dim)
-        v = self.v_proj(x).view(x.size(0), self.num_heads, self.head_dim)
+        N = x.size(0)
+        q = self.q_proj(x).view(N, self.num_heads, self.head_dim)
+        k = self.k_proj(x).view(N, self.num_heads, self.head_dim)
+        v = self.v_proj(x).view(N, self.num_heads, self.head_dim)
         
-        # Compute attention scores
-        attn_scores = torch.einsum('nhd,mhd->nmh', q, k) / np.sqrt(self.head_dim)
-        
-        # Apply neighborhood mask: only attend to neighbors
+        # Extract edges from sparse adjacency
+        # We add self-loops explicitly
         if adj.is_sparse:
-            # Create dense mask from sparse adj
-            mask = adj.to_dense().unsqueeze(-1).expand(-1, -1, self.num_heads)
+            indices = adj._indices()  # [2, nnz]
+            values = adj._values()
         else:
-            mask = adj.unsqueeze(-1).expand(-1, -1, self.num_heads)
+            # If dense (should not happen in our pipeline), convert
+            indices = adj.nonzero().t()
+            values = adj[indices[0], indices[1]]
         
-        # Add self-loop
-        eye = torch.eye(x.size(0), device=x.device).unsqueeze(-1).expand(-1, -1, self.num_heads)
-        mask = torch.clamp(mask + eye, 0, 1)
+        # Add self-loops explicitly
+        eye_indices = torch.arange(N, device=x.device)
+        self_loop_idx = torch.stack([eye_indices, eye_indices], dim=0)
+        indices = torch.cat([indices, self_loop_idx], dim=1)
+        if values.numel() > 0:
+            values = torch.cat([values, torch.ones(N, device=x.device, dtype=values.dtype)], dim=0)
+        else:
+            values = torch.ones(indices.size(1), device=x.device, dtype=x.dtype)
         
-        attn_scores = attn_scores.masked_fill(mask == 0, float('-inf'))
-        attn_weights = F.softmax(attn_scores, dim=1)
-        attn_weights = torch.nan_to_num(attn_weights, 0.0)
+        src = indices[0]  # [E]
+        dst = indices[1]  # [E]
         
-        # Aggregate values
-        out = torch.einsum('nmh,mhd->nhd', attn_weights, v)
-        out = out.reshape(x.size(0), self.hidden_dim)
+        # Compute attention scores only for edges
+        # q[src] * k[dst] -> [E, num_heads, head_dim]
+        q_src = q[src]    # [E, num_heads, head_dim]
+        k_dst = k[dst]    # [E, num_heads, head_dim]
+        v_dst = v[dst]    # [E, num_heads, head_dim]
+        
+        attn_scores = (q_src * k_dst).sum(dim=-1) / np.sqrt(self.head_dim)  # [E, num_heads]
+        
+        # Apply edge weights if available (optional)
+        if values is not None and values.numel() > 0:
+            edge_weights = values.unsqueeze(1)  # [E, 1]
+            attn_scores = attn_scores * edge_weights
+        
+        # Sparse softmax per source node
+        attn_weights = scatter_softmax(attn_scores, src, num_nodes=N)  # [E, num_heads]
+        
+        # Aggregate values weighted by attention
+        # v_dst: [E, num_heads, head_dim], attn_weights: [E, num_heads]
+        weighted_v = v_dst * attn_weights.unsqueeze(-1)  # [E, num_heads, head_dim]
+        
+        # Scatter-add back to nodes
+        out = torch.zeros(N, self.num_heads, self.head_dim, device=x.device, dtype=x.dtype)
+        out = out.scatter_add(0, src.unsqueeze(1).unsqueeze(2).expand(-1, self.num_heads, self.head_dim), weighted_v)
+        
+        out = out.reshape(N, self.hidden_dim)
         out = self.out_proj(out)
         out = self.dropout(out)
         x = residual + out
@@ -137,32 +193,19 @@ class MaskedFeaturePrediction(nn.Module):
         h: [N, hidden_dim] encoded features
         he_input: [N, he_dim] original H&E embeddings (target)
         """
-        # Project he_input to same dimension
-        if h.shape[-1] != he_input.shape[-1]:
-            # Randomly mask some cells
-            N = h.shape[0]
-            num_mask = max(1, int(N * self.mask_ratio))
-            mask_indices = torch.randperm(N, device=h.device)[:num_mask]
-            
-            # Predict masked features
-            pred = self.decoder(h[mask_indices])
-            target = he_input[mask_indices]
-            
-            # Simple projection if dimensions differ
-            if pred.shape[-1] != target.shape[-1]:
-                target_proj = nn.Linear(target.shape[-1], pred.shape[-1], device=h.device)
-                target = target_proj(target)
-            
-            loss = self.criterion(pred, target)
-        else:
-            N = h.shape[0]
-            num_mask = max(1, int(N * self.mask_ratio))
-            mask_indices = torch.randperm(N, device=h.device)[:num_mask]
-            
-            pred = self.decoder(h[mask_indices])
-            target = he_input[mask_indices]
-            loss = self.criterion(pred, target)
+        N = h.shape[0]
+        num_mask = max(1, int(N * self.mask_ratio))
+        mask_indices = torch.randperm(N, device=h.device)[:num_mask]
         
+        pred = self.decoder(h[mask_indices])
+        target = he_input[mask_indices]
+        
+        # Simple projection if dimensions differ
+        if pred.shape[-1] != target.shape[-1]:
+            target_proj = nn.Linear(target.shape[-1], pred.shape[-1], device=h.device)
+            target = target_proj(target)
+        
+        loss = self.criterion(pred, target)
         return loss
 
 
